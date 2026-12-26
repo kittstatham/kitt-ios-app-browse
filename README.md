@@ -4,7 +4,7 @@
 
 **给 AI 用的 iOS 真机应用浏览与截图 Skill：直连 WDA 打开任意 App、读元素树并点击滑动，输出高清截图与 JSON 清单回执，开箱即用。**
 
-[![Version](https://img.shields.io/badge/version-v1.0.0-1d4ed8?style=flat-square)](./SKILL.md)
+[![Version](https://img.shields.io/badge/version-v1.1.0-1d4ed8?style=flat-square)](./SKILL.md)
 [![Runtime](https://img.shields.io/badge/python-%E2%89%A53.9-0f2a52?style=flat-square)](./scripts/ios_browse.py)
 [![Dependencies](https://img.shields.io/badge/external%20dependencies-0-059669?style=flat-square)](./scripts/ios_browse.py)
 [![License](https://img.shields.io/badge/license-MIT-3b82f6?style=flat-square)](./LICENSE)
@@ -48,6 +48,7 @@ flowchart LR
 
 | 命令 | 适用场景 | 核心行为 |
 |---|---|---|
+| `doctor` | 首次上手或异常排查 | 检查 Python、系统平台、WDA `8100` 连通性与真机会话，异常时输出中文排查指引 |
 | `status` | 执行前检查通道与会话 | 查询 WDA `/status` 并返回当前就绪状态与 `sessionId` |
 | `open` | 切换或拉起目标应用 | 按 `--bundle-id` 激活已安装的 iOS App |
 | `source` | 查看页面结构与可点文字 | 读取当前界面无障碍树，`--summary` 提取去重标签列表 |
@@ -57,6 +58,14 @@ flowchart LR
 | `run-plan` | 固定多页巡检与回归采样 | 按 JSON 步骤顺序执行并输出汇总回执 `manifest.json` |
 
 默认优先采用「`open` → `source --summary` → `tap --label` → `screenshot`」的回读验证节奏；批量计划字段定义见 [references/plan-schema.md](./references/plan-schema.md)。
+
+---
+
+## 使用前准备与团队分发注意
+
+- **前置环境要求**：单机跑通需准备 **macOS + Xcode 签名运行 WDA + iPhone 开启开发者模式与 UI 自动化 + `8100` 端口转发**（或通过 `--wda-url` 连接团队共享测试机）；Windows 仅在连接远端共享 WDA 时可用。
+- **团队分发提醒**：若本仓库为私有（`PRIVATE`）状态，同事直接复制 GitHub 安装链接会拉取失败；请先为同事开通仓库访问权限，或由管理员打包压缩包 / 同步至内网仓库，并建议随 `kitt-ios-connect` 一并分发。
+- **首次上手建议**：先让 AI 执行一次 `doctor` 自检确认环境就绪，看到 `"ok": true` 后再开始打开 App 和截图。
 
 ---
 
@@ -100,7 +109,7 @@ kitt-ios-app-browse/
 ├── LICENSE                        # MIT 许可
 ├── .gitignore                     # 排除缓存、截图与临时清单文件
 ├── scripts/
-│   └── ios_browse.py              # 零依赖 Python 脚本（7 个真机浏览子命令）
+│   └── ios_browse.py              # 零依赖 Python 脚本（8 个真机浏览子命令）
 └── references/
     └── plan-schema.md             # run-plan 的 JSON 浏览计划字段规范
 ```

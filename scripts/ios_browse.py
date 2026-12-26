@@ -18,6 +18,79 @@ from typing import Any
 DEFAULT_WDA_URL = "http://127.0.0.1:8100"
 
 
+class WDAError(RuntimeError):
+    """Structured WDA error with localized message and actionable hint."""
+
+    def __init__(
+        self,
+        message: str,
+        hint: str = "",
+        detail: str = "",
+        status_code: int | None = None,
+        session_invalid: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.message = message
+        self.hint = hint
+        self.detail = detail
+        self.status_code = status_code
+        self.session_invalid = session_invalid
+
+
+def format_connection_hint(wda_url: str) -> str:
+    return (
+        f"请确认：1) macOS 已通过 USB 连接 iPhone 并解锁屏幕；"
+        f"2) 真机上的 WebDriverAgent 已签名运行；"
+        f"3) 本机 8100 端口转发已开启（可用 kitt-ios-connect 或 iproxy/go-ios）。"
+        f"若连接共享测试机，请用 --wda-url 指定远端地址（当前：{wda_url}），或先执行 doctor 自检。"
+    )
+
+
+def parse_wda_http_error(exc: urllib.error.HTTPError, wda_url: str) -> WDAError:
+    body = ""
+    try:
+        body = exc.read().decode("utf-8", errors="replace")
+    except Exception:
+        body = ""
+    wda_err = ""
+    wda_msg = ""
+    try:
+        payload = json.loads(body) if body else {}
+        val = payload.get("value") if isinstance(payload, dict) else None
+        if isinstance(val, dict):
+            wda_err = str(val.get("error") or "").strip()
+            wda_msg = str(val.get("message") or "").strip()
+    except json.JSONDecodeError:
+        pass
+    detail = wda_msg or wda_err or body[:300].strip() or str(exc)
+    combined = f"{wda_err} {wda_msg} {body}".lower()
+
+    if any(k in combined for k in ("device is locked", "locked", "passcode", "unlock")):
+        return WDAError(
+            message="iPhone 可能处于锁屏状态，无法执行界面操作",
+            hint="请先手动点亮并解锁 iPhone 屏幕，再重新执行命令。",
+            detail=detail,
+            status_code=exc.code,
+        )
+    if (
+        any(k in combined for k in ("invalid session id", "invalid session", "session does not exist", "no such session"))
+        or (exc.code == 404 and "session" in combined)
+    ):
+        return WDAError(
+            message="WDA 会话已失效且自动重建失败",
+            hint="请确认 WDA 服务仍在运行，或先执行 doctor 自检后重试。",
+            detail=detail,
+            status_code=exc.code,
+            session_invalid=True,
+        )
+    return WDAError(
+        message=f"WDA 接口返回异常（HTTP {exc.code}）",
+        hint=format_connection_hint(wda_url),
+        detail=detail,
+        status_code=exc.code,
+    )
+
+
 class WDAClient:
     def __init__(self, base_url: str = DEFAULT_WDA_URL, timeout: float = 20.0) -> None:
         self.base_url = base_url.rstrip("/")
@@ -32,43 +105,78 @@ class WDAClient:
             method=method,
             headers={"Content-Type": "application/json"},
         )
-        with urllib.request.urlopen(request, timeout=timeout or self.timeout) as resp:
-            return json.loads(resp.read().decode("utf-8", errors="replace"))
+        try:
+            with urllib.request.urlopen(request, timeout=timeout or self.timeout) as resp:
+                return json.loads(resp.read().decode("utf-8", errors="replace"))
+        except urllib.error.HTTPError as exc:
+            raise parse_wda_http_error(exc, self.base_url) from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise WDAError(
+                message=f"无法连接到 WDA 服务（{self.base_url}）",
+                hint=format_connection_hint(self.base_url),
+                detail=str(exc),
+            ) from exc
+
+    def req_with_session(
+        self,
+        method: str,
+        path_template: str,
+        body: dict[str, Any] | None = None,
+        timeout: float | None = None,
+        bundle_id: str | None = None,
+    ) -> dict[str, Any]:
+        sid = self.ensure_session(bundle_id=bundle_id)
+        try:
+            return self.req(method, path_template.format(sid=sid), body=body, timeout=timeout)
+        except WDAError as exc:
+            if not exc.session_invalid:
+                raise
+            self.session_id = None
+            new_sid = self.ensure_session(bundle_id=bundle_id, force_new=True)
+            return self.req(method, path_template.format(sid=new_sid), body=body, timeout=timeout)
 
     def status(self) -> dict[str, Any]:
         return self.req("GET", "/status", timeout=5.0)
 
-    def ensure_session(self, bundle_id: str | None = None) -> str:
-        if self.session_id:
+    def ensure_session(self, bundle_id: str | None = None, force_new: bool = False) -> str:
+        if self.session_id and not force_new:
             return self.session_id
-        st = self.status()
-        sid = st.get("sessionId")
-        if sid:
-            self.session_id = sid
-            return sid
+        if not force_new:
+            st = self.status()
+            sid = st.get("sessionId")
+            if sid:
+                self.session_id = str(sid)
+                return self.session_id
         caps: dict[str, Any] = {}
         if bundle_id:
             caps["bundleId"] = bundle_id
         res = self.req("POST", "/session", {"capabilities": {"alwaysMatch": caps}}, timeout=30.0)
         sid = res.get("sessionId") or (res.get("value") or {}).get("sessionId")
         if not sid:
-            raise RuntimeError(f"Failed to create WDA session: {res}")
+            raise WDAError(
+                message="创建 WDA 会话失败",
+                hint="请先执行 doctor 自检确认 WDA 与真机屏幕状态正常。",
+                detail=str(res)[:300],
+            )
         self.session_id = str(sid)
         return self.session_id
 
     def activate_app(self, bundle_id: str) -> None:
-        sid = self.ensure_session(bundle_id=bundle_id)
-        self.req("POST", f"/session/{sid}/wda/apps/activate", {"bundleId": bundle_id}, timeout=20.0)
+        self.req_with_session(
+            "POST",
+            "/session/{sid}/wda/apps/activate",
+            {"bundleId": bundle_id},
+            timeout=20.0,
+            bundle_id=bundle_id,
+        )
 
     def window_size(self) -> tuple[int, int]:
-        sid = self.ensure_session()
-        res = self.req("GET", f"/session/{sid}/window/size", timeout=10.0)
+        res = self.req_with_session("GET", "/session/{sid}/window/size", timeout=10.0)
         val = res.get("value") or {}
         return int(val.get("width", 428)), int(val.get("height", 926))
 
     def source_xml(self) -> str:
-        sid = self.ensure_session()
-        res = self.req("GET", f"/session/{sid}/source", timeout=25.0)
+        res = self.req_with_session("GET", "/session/{sid}/source", timeout=25.0)
         return str(res.get("value") or "")
 
     def screenshot_bytes(self) -> bytes:
@@ -77,10 +185,9 @@ class WDAClient:
         return base64.b64decode(b64)
 
     def tap_xy(self, x: float, y: float) -> None:
-        sid = self.ensure_session()
-        self.req(
+        self.req_with_session(
             "POST",
-            f"/session/{sid}/actions",
+            "/session/{sid}/actions",
             {
                 "actions": [
                     {
@@ -111,11 +218,10 @@ class WDAClient:
         elif direction == "right":
             fx, fy, tx, ty = int(w * 0.18), cy, int(w * 0.82), cy
         else:
-            raise ValueError(f"Unsupported direction: {direction}")
-        sid = self.ensure_session()
-        self.req(
+            raise ValueError(f"不支持的滑动方向：{direction}")
+        self.req_with_session(
             "POST",
-            f"/session/{sid}/wda/dragfromtoforduration",
+            "/session/{sid}/wda/dragfromtoforduration",
             {"fromX": fx, "fromY": fy, "toX": tx, "toY": ty, "duration": 0.35},
             timeout=15.0,
         )
@@ -164,13 +270,15 @@ def find_element(
     target: str,
     exact: bool = False,
     prefer_bottom: bool = False,
+    window_height: int | None = None,
 ) -> dict[str, Any] | None:
     elems = parse_elements(xml_text)
     if prefer_bottom:
-        # Restrict bottom tab bar candidates first when requested
+        # Restrict bottom tab bar candidates by screen height ratio (~bottom 22%)
+        bottom_threshold = (window_height * 0.78) if (window_height and window_height > 0) else 720.0
         bottom_hits = []
         for e in elems:
-            if e["cy"] < 720:
+            if e["cy"] < bottom_threshold:
                 continue
             if exact:
                 matched = e["label"] == target or e["name"] == target
@@ -194,6 +302,120 @@ def find_element(
     # Prefer exact label match and smaller clickable element
     hits.sort(key=lambda d: (0 if d["label"] == target or d["name"] == target else 1, d["width"] * d["height"]))
     return hits[0]
+
+
+def cmd_doctor(client: WDAClient, _args: argparse.Namespace) -> int:
+    checks: list[dict[str, Any]] = []
+    hints: list[str] = []
+
+    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    python_ok = sys.version_info >= (3, 9)
+    checks.append(
+        {
+            "name": "python",
+            "ok": python_ok,
+            "version": py_ver,
+            "message": f"Python {py_ver} 可用" if python_ok else f"Python 版本过低（{py_ver}），需要 3.9 及以上",
+        }
+    )
+    if not python_ok:
+        hints.append("请安装或切换到 Python 3.9 及以上版本后重试。")
+
+    is_macos = sys.platform == "darwin"
+    if is_macos:
+        checks.append(
+            {
+                "name": "platform",
+                "ok": True,
+                "platform": sys.platform,
+                "message": "当前为 macOS 环境",
+            }
+        )
+    else:
+        plat_hint = (
+            "当前非 macOS 系统，无法在本地签名运行 iPhone WDA；"
+            "如需操作真机，请改用 macOS 或通过 --wda-url 连接已就绪的远端 WDA 服务。"
+        )
+        checks.append(
+            {
+                "name": "platform",
+                "ok": True,
+                "warning": True,
+                "platform": sys.platform,
+                "message": plat_hint,
+            }
+        )
+        hints.append(plat_hint)
+
+    wda_status_ok = False
+    wda_session_ok = False
+    try:
+        st = client.status()
+        val = st.get("value") if isinstance(st.get("value"), dict) else {}
+        ready = val.get("ready")
+        os_info = val.get("os") if isinstance(val.get("os"), dict) else {}
+        ios_info = val.get("ios") if isinstance(val.get("ios"), dict) else {}
+        wda_status_ok = True
+        checks.append(
+            {
+                "name": "wda_status",
+                "ok": True,
+                "ready": ready,
+                "sessionId": st.get("sessionId"),
+                "os": {"name": os_info.get("name"), "version": os_info.get("version")},
+                "ios": ios_info,
+                "message": f"WDA 服务可达（{client.base_url}）",
+            }
+        )
+    except WDAError as exc:
+        checks.append(
+            {
+                "name": "wda_status",
+                "ok": False,
+                "error": exc.message,
+                "detail": exc.detail,
+            }
+        )
+        hint = exc.hint or format_connection_hint(client.base_url)
+        if hint not in hints:
+            hints.append(hint)
+
+    if wda_status_ok:
+        try:
+            w, h = client.window_size()
+            wda_session_ok = True
+            checks.append(
+                {
+                    "name": "wda_session",
+                    "ok": True,
+                    "sessionId": client.session_id,
+                    "windowSize": {"width": w, "height": h},
+                    "message": f"真机会话正常（屏幕逻辑尺寸 {w}×{h}）",
+                }
+            )
+        except WDAError as exc:
+            checks.append(
+                {
+                    "name": "wda_session",
+                    "ok": False,
+                    "error": exc.message,
+                    "detail": exc.detail,
+                }
+            )
+            if exc.hint and exc.hint not in hints:
+                hints.append(exc.hint)
+
+    overall_ok = python_ok and wda_status_ok and wda_session_ok
+    result = {
+        "ok": overall_ok,
+        "wdaUrl": client.base_url,
+        "platform": sys.platform,
+        "python": py_ver,
+        "checks": checks,
+        "hints": hints,
+    }
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0 if overall_ok else 1
 
 
 def cmd_status(client: WDAClient, _args: argparse.Namespace) -> int:
@@ -237,15 +459,33 @@ def cmd_source(client: WDAClient, args: argparse.Namespace) -> int:
 def cmd_tap(client: WDAClient, args: argparse.Namespace) -> int:
     if args.label:
         xml_text = client.source_xml()
-        el = find_element(xml_text, args.label, exact=args.exact, prefer_bottom=args.prefer_bottom)
+        win_h: int | None = None
+        if args.prefer_bottom:
+            _, win_h = client.window_size()
+        el = find_element(
+            xml_text,
+            args.label,
+            exact=args.exact,
+            prefer_bottom=args.prefer_bottom,
+            window_height=win_h,
+        )
         if not el:
-            print(json.dumps({"ok": False, "error": f"label not found: {args.label}"}, ensure_ascii=False))
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": f"未在当前页面找到标签：{args.label}",
+                        "hint": "请先执行 source --summary 查看当前页面真实可见标签，确认文案是否一致、是否需要去掉 --exact，或先 swipe 滚动后再试。",
+                    },
+                    ensure_ascii=False,
+                )
+            )
             return 2
         client.tap_xy(el["cx"], el["cy"])
         print(json.dumps({"ok": True, "tapped": el}, ensure_ascii=False))
         return 0
     if args.x is None or args.y is None:
-        raise SystemExit("Provide either --label or both --x and --y")
+        raise SystemExit("请提供 --label，或同时提供 --x 和 --y")
     client.tap_xy(args.x, args.y)
     print(json.dumps({"ok": True, "tapped": {"x": args.x, "y": args.y}}, ensure_ascii=False))
     return 0
@@ -290,18 +530,23 @@ def cmd_run_plan(client: WDAClient, args: argparse.Namespace) -> int:
             elif action == "tap":
                 if "label" in step:
                     xml_text = client.source_xml()
+                    prefer_bottom = bool(step.get("preferBottom", False))
+                    win_h: int | None = None
+                    if prefer_bottom:
+                        _, win_h = client.window_size()
                     el = find_element(
                         xml_text,
                         str(step["label"]),
                         exact=bool(step.get("exact", False)),
-                        prefer_bottom=bool(step.get("preferBottom", False)),
+                        prefer_bottom=prefer_bottom,
+                        window_height=win_h,
                     )
                     if not el:
                         if step.get("optional"):
                             rec["skipped"] = True
-                            rec["reason"] = f"label not found: {step['label']}"
+                            rec["reason"] = f"未在当前页面找到标签：{step['label']}"
                         else:
-                            raise RuntimeError(f"label not found: {step['label']}")
+                            raise RuntimeError(f"未在当前页面找到标签：{step['label']}")
                     else:
                         client.tap_xy(el["cx"], el["cy"])
                         rec["tapped"] = el
@@ -327,6 +572,15 @@ def cmd_run_plan(client: WDAClient, args: argparse.Namespace) -> int:
                 rec["elementCount"] = len(parse_elements(xml_text))
             else:
                 raise ValueError(f"Unknown action: {action}")
+        except WDAError as exc:
+            rec["ok"] = False
+            rec["error"] = exc.message
+            if exc.hint:
+                rec["hint"] = exc.hint
+            if exc.detail:
+                rec["detail"] = exc.detail
+            results.append(rec)
+            break
         except Exception as exc:
             rec["ok"] = False
             rec["error"] = str(exc)
@@ -350,6 +604,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Generic iOS real-device app browser via WDA")
     parser.add_argument("--wda-url", default=DEFAULT_WDA_URL)
     sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_doc = sub.add_parser("doctor")
+    p_doc.set_defaults(func=cmd_doctor)
 
     p_st = sub.add_parser("status")
     p_st.set_defaults(func=cmd_status)
@@ -388,8 +645,16 @@ def main() -> int:
     client = WDAClient(base_url=args.wda_url)
     try:
         return int(args.func(client, args))
+    except WDAError as exc:
+        print(
+            json.dumps(
+                {"ok": False, "error": exc.message, "hint": exc.hint, "detail": exc.detail},
+                ensure_ascii=False,
+            )
+        )
+        return 1
     except (urllib.error.URLError, TimeoutError, RuntimeError, OSError) as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        print(json.dumps({"ok": False, "error": f"执行失败：{exc}", "detail": str(exc)}, ensure_ascii=False))
         return 1
 
 

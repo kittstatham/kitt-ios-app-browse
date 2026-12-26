@@ -29,7 +29,7 @@
 | :--- | :--- | :--- | :--- |
 | `open` | `bundleId` | - | 激活目标 App（自动复用或新建 WDA 会话） |
 | `wait` | `seconds` | - | 等待页面加载或动画结束 |
-| `tap` | `label` 或 `x`+`y` | `exact`（默认 false）、`optional`（默认 false）、`preferBottom`（默认 false） | 点击匹配元素中心点或指定逻辑坐标 |
+| `tap` | `label` 或 `x`+`y` | `exact`（默认 false）、`optional`（默认 false）、`preferBottom`（默认 false） | 点击匹配元素中心点或指定逻辑坐标；`preferBottom` 按真机屏幕高度底部约 22% 区域优先匹配（自动适配各尺寸 iPhone） |
 | `swipe` | `direction`（`up`/`down`/`left`/`right`） | - | 按屏幕比例平滑滑动 |
 | `screenshot` | `file` | - | 抓取全屏 PNG 存入 `out-dir/file` |
 | `source` | `file` | - | 抓取无障碍树 XML 存入 `out-dir/file` |
